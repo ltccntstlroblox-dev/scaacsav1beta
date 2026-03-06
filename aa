@@ -1,0 +1,2220 @@
+-- BLACKOUT PANEL v3.0 — Scanner-Hardcoded
+-- Fly + Noclip + Kill Aura | Sidebar nav, pill toggles, sliders
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local TweenService      = game:GetService("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera      = workspace.CurrentCamera
+local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
+
+-- ══════════════════════════════════════════════
+--  FLY SETTINGS
+-- ══════════════════════════════════════════════
+local FLY_ENABLED  = false
+local FLY_SPEED    = 100
+local FLY_BIND     = Enum.KeyCode.F
+local flyBV, flyBG
+local noclipConn, flyConn
+local moveKeys = {W=0,A=0,S=0,D=0,Up=0,Down=0}
+local settingBind = false
+local originalCanCollide = {}
+
+-- ══════════════════════════════════════════════
+--  KILL AURA SETTINGS
+-- ══════════════════════════════════════════════
+local KILLAURA_ENABLED     = false
+local KILLAURA_RANGE       = 80
+local KILLAURA_TARGET_PART = "Head"
+local TARGET_PLAYERS       = false
+local TARGET_NPCS          = true
+local DELAY_BETWEEN_SWINGS = 0.1
+
+-- Hardcoded remotes from scanner
+local Remotes = {}
+local function safeGet(path)
+    local ok, result = pcall(function()
+        local obj = ReplicatedStorage
+        for _, part in path do
+            obj = obj:WaitForChild(part, 3)
+        end
+        return obj
+    end)
+    return ok and result or nil
+end
+
+Remotes.Swing       = safeGet({"MeleeStorage","Events","Swing"})
+Remotes.MeleeHit    = safeGet({"MeleeStorage","Events","Hit"})
+Remotes.GunHit      = safeGet({"GunStorage","Events","Hit"})
+Remotes.Ragdoll     = safeGet({"Events","Player","Ragdoll"})
+Remotes.Damage      = safeGet({"Events","Player","Damage"})
+Remotes.WalkSpeed   = safeGet({"Events","Player","WalkSpeed"})
+Remotes.SkipShop    = safeGet({"Events","NB","SkipShop"})
+Remotes.Minigame    = safeGet({"Events","Loot","Minigame"})
+Remotes.MinigameResult = safeGet({"Events","Loot","MinigameResult"})
+Remotes.LootObject  = safeGet({"Events","Loot","LootObject"})
+Remotes.UpdateStates = safeGet({"Events","Player","UpdateStates"})
+
+local KILLAURA_SUPPORTED = Remotes.Swing ~= nil and Remotes.MeleeHit ~= nil
+if not KILLAURA_SUPPORTED then
+    warn("Kill Aura: MeleeStorage not found — disabled.")
+end
+
+-- ══════════════════════════════════════════════
+--  FLY LOGIC
+-- ══════════════════════════════════════════════
+local function toggleFly(enable)
+    FLY_ENABLED = enable
+    local char = LocalPlayer.Character
+    if not char or not char:FindFirstChild("HumanoidRootPart") then return end
+    local root = char.HumanoidRootPart
+    if enable then
+        originalCanCollide = {}
+        for _, part in char:GetDescendants() do
+            if part:IsA("BasePart") then originalCanCollide[part] = part.CanCollide end
+        end
+        flyBV = Instance.new("BodyVelocity")
+        flyBV.MaxForce = Vector3.new(1e7,1e7,1e7)
+        flyBV.Velocity = Vector3.new(0,0,0)
+        flyBV.Parent = root
+        flyBG = Instance.new("BodyGyro")
+        flyBG.MaxTorque = Vector3.new(1e7,1e7,1e7)
+        flyBG.P = 25000
+        flyBG.Parent = root
+        -- Kill parkour/mantle so we don't get grabbed during fly
+        local function suppressParkour(c)
+            if not c then return end
+            pcall(function() c:SetAttribute("CanParkourMove", false) end)
+            pcall(function() c:SetAttribute("Parkour", false) end)
+            pcall(function() c:SetAttribute("ServerParkour", false) end)
+            pcall(function() c:SetAttribute("Sliding", false) end)
+            -- Remove any active parkour state objects
+            for _, obj in c:GetDescendants() do
+                if obj.Name == "ParkourState" or obj.Name == "ClimbState" then
+                    pcall(function() obj:Destroy() end)
+                end
+            end
+        end
+        suppressParkour(char)
+
+        noclipConn = RunService.Stepped:Connect(function()
+            local c = LocalPlayer.Character
+            if not c then return end
+            for _, part in c:GetDescendants() do
+                if part:IsA("BasePart") then part.CanCollide = false end
+            end
+            -- Keep suppressing parkour every frame so it can't re-trigger
+            pcall(function() c:SetAttribute("CanParkourMove", false) end)
+            pcall(function() c:SetAttribute("Parkour", false) end)
+        end)
+        flyConn = RunService.Heartbeat:Connect(function()
+            if not FLY_ENABLED then return end
+            local dir = Vector3.new()
+            if moveKeys.W==1 then dir+=Camera.CFrame.LookVector end
+            if moveKeys.S==1 then dir-=Camera.CFrame.LookVector end
+            if moveKeys.A==1 then dir-=Camera.CFrame.RightVector end
+            if moveKeys.D==1 then dir+=Camera.CFrame.RightVector end
+            if moveKeys.Up==1   then dir+=Vector3.new(0,1,0) end
+            if moveKeys.Down==1 then dir-=Vector3.new(0,1,0) end
+            flyBV.Velocity = dir.Magnitude>0.01 and dir.Unit*FLY_SPEED or Vector3.new(0,0,0)
+            flyBG.CFrame = Camera.CFrame
+        end)
+    else
+        for part,can in pairs(originalCanCollide) do
+            if part and part.Parent then part.CanCollide = can end
+        end
+        originalCanCollide = {}
+        if flyBV then flyBV:Destroy() end
+        if flyBG then flyBG:Destroy() end
+        if noclipConn then noclipConn:Disconnect() end
+        if flyConn then flyConn:Disconnect() end
+        -- Restore parkour when fly turns off
+        local c = LocalPlayer.Character
+        if c then
+            pcall(function() c:SetAttribute("CanParkourMove", true) end)
+            pcall(function() c:SetAttribute("Parkour", false) end)
+        end
+    end
+end
+
+-- ══════════════════════════════════════════════
+--  KILL AURA LOGIC
+-- ══════════════════════════════════════════════
+local function IsValidTarget(c)
+    if not c then return false end
+    if c == LocalPlayer.Character then return false end
+    -- Scanner confirmed: Downed is a bool attribute on character (Downed=true means downed)
+    if c:GetAttribute("Downed") == true then return false end
+    -- NL attribute seen on NPCs (NL=false means not null/active)
+    if c:GetAttribute("NL") == true then return false end
+    local hum = c:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health <= 0 then return false end
+    return true
+end
+local function GetClosest(models, pos)
+    local closest, dist = nil, math.huge
+    for _, m in models do
+        if not m:IsA("Model") then continue end
+        local r = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+        if not r then continue end
+        local d = (r.Position-pos).Magnitude
+        if d < dist then closest=m dist=d end
+    end
+    return closest, dist
+end
+local killAuraConnection
+local function StartKillAura()
+    if killAuraConnection then killAuraConnection:Disconnect() end
+
+    local NPCsFolder = workspace:FindFirstChild("NPCs")
+    local CustomFolder = NPCsFolder and NPCsFolder:FindFirstChild("Custom")
+    local HostileFolder = NPCsFolder and NPCsFolder:FindFirstChild("Hostile")
+    local CharsFolder = workspace:FindFirstChild("Chars")
+
+    local lastSwing = 0
+
+    killAuraConnection = RunService.Heartbeat:Connect(function()
+        if not KILLAURA_ENABLED then return end
+        if not LocalPlayer.Character then return end
+        if not LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then return end
+
+        local now = tick()
+        if now - lastSwing < DELAY_BETWEEN_SWINGS then return end
+
+        local myPos = LocalPlayer.Character.HumanoidRootPart.Position
+        local bestTarget, bestDist = nil, KILLAURA_RANGE+1
+
+        if TARGET_PLAYERS then
+            -- Players live in workspace.Chars (confirmed from scanner: Chars 1 children)
+            if CharsFolder then
+                for _, char in CharsFolder:GetChildren() do
+                    if char:IsA("Model") and IsValidTarget(char) then
+                        local r = char:FindFirstChild("HumanoidRootPart")
+                        if r then
+                            local d = (r.Position-myPos).Magnitude
+                            if d<=KILLAURA_RANGE and d<bestDist then bestTarget=char bestDist=d end
+                        end
+                    end
+                end
+            end
+            -- Also check Players service as fallback
+            for _, plr in Players:GetPlayers() do
+                if plr==LocalPlayer then continue end
+                if not plr.Character or not IsValidTarget(plr.Character) then continue end
+                local r = plr.Character:FindFirstChild("HumanoidRootPart")
+                if not r then continue end
+                local d = (r.Position-myPos).Magnitude
+                if d<=KILLAURA_RANGE and d<bestDist then bestTarget=plr.Character bestDist=d end
+            end
+        end
+
+        if TARGET_NPCS then
+            local candidates = {}
+            local seen = {}
+            local function tryAdd(npc)
+                if seen[npc] then return end
+                if not npc:IsA("Model") then return end
+                if not IsValidTarget(npc) then return end
+                seen[npc] = true
+                table.insert(candidates, npc)
+            end
+
+            -- Primary: NPCs.Custom (confirmed 7 Nightbound Wraiths here)
+            if CustomFolder then
+                for _, npc in CustomFolder:GetChildren() do tryAdd(npc) end
+            end
+            -- Secondary: NPCs.Hostile
+            if HostileFolder then
+                for _, npc in HostileFolder:GetChildren() do tryAdd(npc) end
+            end
+            -- CollectionService NPC tag (confirmed: NPC x7, ActiveCharacter x6)
+            for _, npc in CollectionService:GetTagged("NPC") do
+                if npc:IsDescendantOf(workspace) then tryAdd(npc) end
+            end
+            -- ActiveCharacter tag catches currently active enemies
+            for _, npc in CollectionService:GetTagged("ActiveCharacter") do
+                if npc:IsDescendantOf(workspace) then tryAdd(npc) end
+            end
+
+            local npc, dist = GetClosest(candidates, myPos)
+            if npc and dist<=KILLAURA_RANGE and (not bestTarget or dist<bestDist) then
+                bestTarget=npc bestDist=dist
+            end
+        end
+
+        if not bestTarget then return end
+        local hitPart = bestTarget:FindFirstChild(KILLAURA_TARGET_PART)
+            or bestTarget:FindFirstChild("HumanoidRootPart")
+            or bestTarget.PrimaryPart
+        if not hitPart then return end
+        if not KILLAURA_SUPPORTED then return end
+        lastSwing = tick()
+        task.spawn(function()
+            local ok, swingResult = pcall(function() return Remotes.Swing:InvokeServer() end)
+            local delay = (ok and swingResult and swingResult.Delay) or DELAY_BETWEEN_SWINGS
+            lastSwing = tick() + delay
+            pcall(function() Remotes.MeleeHit:FireServer(hitPart, hitPart.Position) end)
+        end)
+    end)
+end
+
+-- ══════════════════════════════════════════════
+--  COLOUR PALETTE
+-- ══════════════════════════════════════════════
+local C = {
+    BG        = Color3.fromRGB(24, 24, 27),
+    SIDEBAR   = Color3.fromRGB(18, 18, 21),
+    ROW       = Color3.fromRGB(32, 32, 37),
+    ROW_HOV   = Color3.fromRGB(40, 40, 47),
+    DIVIDER   = Color3.fromRGB(44, 44, 52),
+    ACCENT    = Color3.fromRGB(56, 139, 253),
+    TEXT      = Color3.fromRGB(228, 228, 235),
+    SUBTEXT   = Color3.fromRGB(120, 120, 138),
+    PILL_OFF  = Color3.fromRGB(58, 58, 70),
+    WHITE     = Color3.fromRGB(255, 255, 255),
+    WARN      = Color3.fromRGB(220, 165, 50),
+}
+
+-- ══════════════════════════════════════════════
+--  BUILD GUI
+-- ══════════════════════════════════════════════
+local sg = Instance.new("ScreenGui")
+sg.Name = "BlackoutPanel"
+sg.ResetOnSpawn = false
+sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+sg.Parent = PlayerGui
+
+-- Window
+local win = Instance.new("Frame")
+win.Size = UDim2.new(0, 370, 0, 460)
+win.Position = UDim2.new(0.5, -185, 0.5, -230)
+win.BackgroundColor3 = C.BG
+win.BorderSizePixel = 0
+win.Parent = sg
+Instance.new("UICorner", win).CornerRadius = UDim.new(0, 10)
+local ws = Instance.new("UIStroke", win)
+ws.Color = C.DIVIDER ws.Thickness = 1
+
+-- Shadow
+local shadow = Instance.new("Frame", win)
+shadow.Size = UDim2.new(1,20,1,20)
+shadow.Position = UDim2.new(0,-10,0,6)
+shadow.BackgroundColor3 = Color3.fromRGB(0,0,0)
+shadow.BackgroundTransparency = 0.68
+shadow.BorderSizePixel = 0
+shadow.ZIndex = win.ZIndex-1
+Instance.new("UICorner", shadow).CornerRadius = UDim.new(0,16)
+
+-- ── TITLE BAR ──
+local tBar = Instance.new("Frame", win)
+tBar.Size = UDim2.new(1,0,0,44)
+tBar.BackgroundColor3 = C.SIDEBAR
+tBar.BorderSizePixel = 0
+Instance.new("UICorner", tBar).CornerRadius = UDim.new(0,10)
+-- fill bottom corners
+local tFill = Instance.new("Frame", tBar)
+tFill.Size = UDim2.new(1,0,0,10)
+tFill.Position = UDim2.new(0,0,1,-10)
+tFill.BackgroundColor3 = C.SIDEBAR
+tFill.BorderSizePixel = 0
+
+local dot = Instance.new("Frame", tBar)
+dot.Size = UDim2.new(0,8,0,8)
+dot.Position = UDim2.new(0,14,0.5,-4)
+dot.BackgroundColor3 = C.ACCENT
+dot.BorderSizePixel = 0
+Instance.new("UICorner",dot).CornerRadius = UDim.new(1,0)
+
+local tTitle = Instance.new("TextLabel", tBar)
+tTitle.Size = UDim2.new(1,-90,1,0)
+tTitle.Position = UDim2.new(0,30,0,0)
+tTitle.BackgroundTransparency = 1
+tTitle.Text = "Blackout Panel"
+tTitle.TextColor3 = C.TEXT
+tTitle.Font = Enum.Font.GothamBold
+tTitle.TextSize = 15
+tTitle.TextXAlignment = Enum.TextXAlignment.Left
+
+local tVer = Instance.new("TextLabel", tBar)
+tVer.Size = UDim2.new(0,60,1,0)
+tVer.Position = UDim2.new(1,-70,0,0)
+tVer.BackgroundTransparency = 1
+tVer.Text = "v3.0"
+tVer.TextColor3 = C.SUBTEXT
+tVer.Font = Enum.Font.Gotham
+tVer.TextSize = 12
+tVer.TextXAlignment = Enum.TextXAlignment.Right
+
+-- Drag
+local dragging, dragInput, dragStart, startPos
+tBar.InputBegan:Connect(function(i)
+    if i.UserInputType==Enum.UserInputType.MouseButton1 then
+        dragging=true dragStart=i.Position startPos=win.Position
+        i.Changed:Connect(function()
+            if i.UserInputState==Enum.UserInputState.End then dragging=false end
+        end)
+    end
+end)
+tBar.InputChanged:Connect(function(i)
+    if i.UserInputType==Enum.UserInputType.MouseMovement then dragInput=i end
+end)
+RunService.RenderStepped:Connect(function()
+    if dragging and dragInput then
+        local d=dragInput.Position-dragStart
+        win.Position=UDim2.new(startPos.X.Scale,startPos.X.Offset+d.X,startPos.Y.Scale,startPos.Y.Offset+d.Y)
+    end
+end)
+
+-- ── SIDEBAR ──
+local sidebar = Instance.new("Frame", win)
+sidebar.Size = UDim2.new(0,116,1,-44)
+sidebar.Position = UDim2.new(0,0,0,44)
+sidebar.BackgroundColor3 = C.SIDEBAR
+sidebar.BorderSizePixel = 0
+Instance.new("UICorner", sidebar).CornerRadius = UDim.new(0,10)
+-- fill top-right & bottom-right corners (square them off where it meets content)
+for _, pos in {UDim2.new(1,-10,0,0), UDim2.new(1,-10,1,-10)} do
+    local f = Instance.new("Frame", sidebar)
+    f.Size = UDim2.new(0,10,0,10)
+    f.Position = pos
+    f.BackgroundColor3 = C.SIDEBAR
+    f.BorderSizePixel = 0
+end
+
+-- divider
+local divLine = Instance.new("Frame", win)
+divLine.Size = UDim2.new(0,1,1,-44)
+divLine.Position = UDim2.new(0,116,0,44)
+divLine.BackgroundColor3 = C.DIVIDER
+divLine.BorderSizePixel = 0
+
+-- sidebar version
+local sVer = Instance.new("TextLabel", sidebar)
+sVer.Size = UDim2.new(1,0,0,22)
+sVer.Position = UDim2.new(0,0,1,-28)
+sVer.BackgroundTransparency = 1
+sVer.Text = "v3.0"
+sVer.TextColor3 = C.DIVIDER
+sVer.Font = Enum.Font.Gotham
+sVer.TextSize = 11
+
+-- ── CONTENT ──
+local content = Instance.new("Frame", win)
+content.Size = UDim2.new(1,-118,1,-44)
+content.Position = UDim2.new(0,118,0,44)
+content.BackgroundTransparency = 1
+
+-- ══════════════════════════════════════════════
+--  UI COMPONENT HELPERS
+-- ══════════════════════════════════════════════
+
+-- Pill toggle — returns (track, setStateFn)
+local function MakePill(parent, xOff, yOff, initState, cb)
+    local track = Instance.new("Frame", parent)
+    track.Size = UDim2.new(0,44,0,24)
+    track.Position = UDim2.new(1, xOff, 0, yOff)
+    track.BackgroundColor3 = initState and C.ACCENT or C.PILL_OFF
+    track.BorderSizePixel = 0
+    Instance.new("UICorner", track).CornerRadius = UDim.new(1,0)
+
+    local knob = Instance.new("Frame", track)
+    knob.Size = UDim2.new(0,18,0,18)
+    knob.Position = initState and UDim2.new(0,23,0.5,-9) or UDim2.new(0,3,0.5,-9)
+    knob.BackgroundColor3 = C.WHITE
+    knob.BorderSizePixel = 0
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1,0)
+
+    local state = initState
+    local hitbox = Instance.new("TextButton", track)
+    hitbox.Size = UDim2.new(1,0,1,0)
+    hitbox.BackgroundTransparency = 1
+    hitbox.Text = ""
+
+    local ti = TweenInfo.new(0.17, Enum.EasingStyle.Quad)
+    hitbox.MouseButton1Click:Connect(function()
+        state = not state
+        TweenService:Create(track, ti, {BackgroundColor3=state and C.ACCENT or C.PILL_OFF}):Play()
+        TweenService:Create(knob, ti, {Position=state and UDim2.new(0,23,0.5,-9) or UDim2.new(0,3,0.5,-9)}):Play()
+        cb(state)
+    end)
+
+    local function setState(s)
+        state = s
+        TweenService:Create(track, ti, {BackgroundColor3=state and C.ACCENT or C.PILL_OFF}):Play()
+        TweenService:Create(knob, ti, {Position=state and UDim2.new(0,23,0.5,-9) or UDim2.new(0,3,0.5,-9)}):Play()
+    end
+    return track, setState
+end
+
+-- Row card
+local function MakeRow(parent, yPos, icon, label, rowH)
+    rowH = rowH or 46
+    local row = Instance.new("Frame", parent)
+    row.Size = UDim2.new(1,-16,0,rowH)
+    row.Position = UDim2.new(0,8,0,yPos)
+    row.BackgroundColor3 = C.ROW
+    row.BorderSizePixel = 0
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0,8)
+
+    local ic = Instance.new("TextLabel", row)
+    ic.Size = UDim2.new(0,24,1,0)
+    ic.Position = UDim2.new(0,10,0,0)
+    ic.BackgroundTransparency = 1
+    ic.Text = icon
+    ic.TextColor3 = C.SUBTEXT
+    ic.Font = Enum.Font.GothamBold
+    ic.TextSize = 15
+
+    local lbl = Instance.new("TextLabel", row)
+    lbl.Size = UDim2.new(0.55,0,0,22)
+    lbl.Position = UDim2.new(0,38,0.5,-11)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextColor3 = C.TEXT
+    lbl.Font = Enum.Font.GothamSemibold
+    lbl.TextSize = 13
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+    return row
+end
+
+-- Section header
+local function MakeHeader(parent, yPos, text)
+    local lbl = Instance.new("TextLabel", parent)
+    lbl.Size = UDim2.new(1,-16,0,24)
+    lbl.Position = UDim2.new(0,8,0,yPos)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = text
+    lbl.TextColor3 = C.SUBTEXT
+    lbl.Font = Enum.Font.GothamSemibold
+    lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+end
+
+-- Slider row
+local function MakeSlider(parent, yPos, label, minV, maxV, defV, cb)
+    local row = MakeRow(parent, yPos, "", label, 64)
+    -- clear the icon placeholder
+    row:FindFirstChildWhichIsA("TextLabel").Text = ""
+
+    local nameLbl = Instance.new("TextLabel", row)
+    nameLbl.Size = UDim2.new(0.6,0,0,20)
+    nameLbl.Position = UDim2.new(0,12,0,8)
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.Text = label
+    nameLbl.TextColor3 = C.TEXT
+    nameLbl.Font = Enum.Font.GothamSemibold
+    nameLbl.TextSize = 13
+    nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+    local valLbl = Instance.new("TextLabel", row)
+    valLbl.Size = UDim2.new(0.35,0,0,20)
+    valLbl.Position = UDim2.new(0.63,0,0,8)
+    valLbl.BackgroundTransparency = 1
+    valLbl.Text = tostring(defV)
+    valLbl.TextColor3 = C.ACCENT
+    valLbl.Font = Enum.Font.GothamBold
+    valLbl.TextSize = 13
+    valLbl.TextXAlignment = Enum.TextXAlignment.Right
+
+    local trackBg = Instance.new("Frame", row)
+    trackBg.Size = UDim2.new(1,-24,0,6)
+    trackBg.Position = UDim2.new(0,12,0,42)
+    trackBg.BackgroundColor3 = C.PILL_OFF
+    trackBg.BorderSizePixel = 0
+    Instance.new("UICorner", trackBg).CornerRadius = UDim.new(1,0)
+
+    local pct = (defV-minV)/(maxV-minV)
+    local fill = Instance.new("Frame", trackBg)
+    fill.Size = UDim2.new(pct,0,1,0)
+    fill.BackgroundColor3 = C.ACCENT
+    fill.BorderSizePixel = 0
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1,0)
+
+    local knob = Instance.new("Frame", trackBg)
+    knob.Size = UDim2.new(0,14,0,14)
+    knob.Position = UDim2.new(pct,-7,0.5,-7)
+    knob.BackgroundColor3 = C.WHITE
+    knob.BorderSizePixel = 0
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1,0)
+
+    local sliding = false
+    local function update(xPos)
+        local rel = math.clamp((xPos-trackBg.AbsolutePosition.X)/trackBg.AbsoluteSize.X,0,1)
+        local val = math.floor(minV+rel*(maxV-minV))
+        fill.Size = UDim2.new(rel,0,1,0)
+        knob.Position = UDim2.new(rel,-7,0.5,-7)
+        valLbl.Text = tostring(val)
+        cb(val)
+    end
+
+    local hitbox = Instance.new("TextButton", trackBg)
+    hitbox.Size = UDim2.new(1,0,3,0)
+    hitbox.Position = UDim2.new(0,0,-1,0)
+    hitbox.BackgroundTransparency = 1
+    hitbox.Text = ""
+    hitbox.MouseButton1Down:Connect(function(x) sliding=true update(x) end)
+    UserInputService.InputChanged:Connect(function(i)
+        if sliding and i.UserInputType==Enum.UserInputType.MouseMovement then update(i.Position.X) end
+    end)
+    UserInputService.InputEnded:Connect(function(i)
+        if i.UserInputType==Enum.UserInputType.MouseButton1 then sliding=false end
+    end)
+end
+
+-- ══════════════════════════════════════════════
+--  TAB PAGES
+-- ══════════════════════════════════════════════
+local pages = {}
+local setFlyPillState   -- forward declare
+
+-- ── FLY PAGE ──
+local flyPage = Instance.new("Frame", content)
+flyPage.Size = UDim2.new(1,0,1,0)
+flyPage.BackgroundTransparency = 1
+flyPage.Visible = true
+
+MakeHeader(flyPage, 8, "FLY / NOCLIP")
+
+local flyRow = MakeRow(flyPage, 34, "✈", "Fly + Noclip")
+local _, setFP = MakePill(flyRow, -56, 11, false, function(s) toggleFly(s) end)
+setFlyPillState = setFP
+
+-- Standalone Noclip (no fly, just walk through walls)
+local NOCLIP_ONLY = false
+local noclipOnlyConn
+local noclipRow = MakeRow(flyPage, 90, "👻", "Noclip Only")
+MakePill(noclipRow, -56, 11, false, function(s)
+    NOCLIP_ONLY = s
+    if s then
+        local char = LocalPlayer.Character
+        if not char then return end
+        noclipOnlyConn = RunService.Stepped:Connect(function()
+            if not NOCLIP_ONLY then return end
+            local c = LocalPlayer.Character
+            if not c then return end
+            for _, part in c:GetDescendants() do
+                if part:IsA("BasePart") then part.CanCollide = false end
+            end
+        end)
+    else
+        if noclipOnlyConn then noclipOnlyConn:Disconnect() noclipOnlyConn = nil end
+        local char = LocalPlayer.Character
+        if char then
+            for _, part in char:GetDescendants() do
+                if part:IsA("BasePart") then part.CanCollide = true end
+            end
+        end
+    end
+end)
+
+MakeSlider(flyPage, 146, "Speed", 50, 200, 100, function(v) FLY_SPEED=v end)
+
+MakeHeader(flyPage, 220, "KEYBIND")
+local bindRow = MakeRow(flyPage, 246, "⌨", "Toggle Hotkey")
+local bindValLbl = Instance.new("TextLabel", bindRow)
+bindValLbl.Size = UDim2.new(0,52,1,0)
+bindValLbl.Position = UDim2.new(1,-60,0,0)
+bindValLbl.BackgroundTransparency = 1
+bindValLbl.Text = "[ F ]"
+bindValLbl.TextColor3 = C.ACCENT
+bindValLbl.Font = Enum.Font.GothamBold
+bindValLbl.TextSize = 12
+bindValLbl.TextXAlignment = Enum.TextXAlignment.Right
+local bindHitbox = Instance.new("TextButton", bindRow)
+bindHitbox.Size = UDim2.new(1,0,1,0)
+bindHitbox.BackgroundTransparency = 1
+bindHitbox.Text = ""
+bindHitbox.MouseButton1Click:Connect(function()
+    settingBind=true
+    bindValLbl.Text="..."
+    bindValLbl.TextColor3=C.WHITE
+end)
+
+pages[1] = flyPage
+
+-- ── KILL AURA PAGE ──
+local kaPage = Instance.new("Frame", content)
+kaPage.Size = UDim2.new(1,0,1,0)
+kaPage.BackgroundTransparency = 1
+kaPage.Visible = false
+
+MakeHeader(kaPage, 8, "KILL AURA")
+
+local kaRow = MakeRow(kaPage, 34, "⚔", "Kill Aura")
+MakePill(kaRow, -56, 11, false, function(s)
+    if not KILLAURA_SUPPORTED then return end
+    KILLAURA_ENABLED = s
+    if s then StartKillAura()
+    elseif killAuraConnection then killAuraConnection:Disconnect() end
+end)
+
+if not KILLAURA_SUPPORTED then
+    local wRow = MakeRow(kaPage, 90, "⚠", "Not supported here", 38)
+    wRow:FindFirstChildWhichIsA("TextLabel").TextColor3 = C.WARN
+    local subLbls = wRow:GetChildren()
+    for _, l in subLbls do
+        if l:IsA("TextLabel") then l.TextColor3 = C.WARN end
+    end
+end
+
+local sliderY = KILLAURA_SUPPORTED and 90 or 138
+MakeSlider(kaPage, sliderY, "Range", 10, 500, 80, function(v) KILLAURA_RANGE=v end)
+
+MakeHeader(kaPage, sliderY+74, "TARGETS")
+local tpRow = MakeRow(kaPage, sliderY+98, "👤", "Players")
+MakePill(tpRow,-56,11,false,function(s) TARGET_PLAYERS=s end)
+local tnRow = MakeRow(kaPage, sliderY+154, "🤖", "NPCs")
+MakePill(tnRow,-56,11,true,function(s) TARGET_NPCS=s end)
+
+pages[2] = kaPage
+
+-- ── SKIP SHOP PAGE ──
+local SKIP_SHOP_ENABLED = false
+local skipShopConn
+
+local function StartSkipShop()
+    if skipShopConn then skipShopConn:Disconnect() end
+    if Remotes.SkipShop then
+        local lastFire = 0
+        skipShopConn = RunService.Heartbeat:Connect(function()
+            if not SKIP_SHOP_ENABLED then return end
+            local now = tick()
+            if now - lastFire < 1 then return end
+            lastFire = now
+            pcall(function() Remotes.SkipShop:FireServer() end)
+        end)
+    else
+        local lastFire = 0
+        skipShopConn = RunService.Heartbeat:Connect(function()
+            if not SKIP_SHOP_ENABLED then return end
+            local now = tick()
+            if now - lastFire < 1 then return end
+            local ok, btn = pcall(function()
+                return PlayerGui:FindFirstChild("Store")
+                    and PlayerGui.Store:FindFirstChild("RollFrame")
+                    and PlayerGui.Store.RollFrame:FindFirstChild("Skip")
+            end)
+            if ok and btn then
+                for _, child in btn:GetDescendants() do
+                    if child:IsA("TextButton") then
+                        pcall(function() child.MouseButton1Click:Fire() end)
+                        lastFire = now
+                        return
+                    end
+                end
+            end
+        end)
+    end
+end
+
+local ssPage = Instance.new("Frame", content)
+ssPage.Size = UDim2.new(1,0,1,0)
+ssPage.BackgroundTransparency = 1
+ssPage.Visible = false
+
+MakeHeader(ssPage, 8, "SHOP AUTOMATION")
+
+local ssRow = MakeRow(ssPage, 34, "🛒", "Auto Skip Shop")
+MakePill(ssRow, -56, 11, false, function(s)
+    SKIP_SHOP_ENABLED = s
+    if s then
+        StartSkipShop()
+    else
+        if skipShopConn then skipShopConn:Disconnect() end
+    end
+end)
+
+-- Info card
+local infoRow = Instance.new("Frame", ssPage)
+infoRow.Size = UDim2.new(1,-16,0,72)
+infoRow.Position = UDim2.new(0,8,0,90)
+infoRow.BackgroundColor3 = C.ROW
+infoRow.BorderSizePixel = 0
+Instance.new("UICorner", infoRow).CornerRadius = UDim.new(0,8)
+
+local infoLbl = Instance.new("TextLabel", infoRow)
+infoLbl.Size = UDim2.new(1,-16,1,0)
+infoLbl.Position = UDim2.new(0,8,0,0)
+infoLbl.BackgroundTransparency = 1
+infoLbl.Text = "Automatically clicks ACCEPT\nwhen the Skip Shop prompt\nappears between rounds."
+infoLbl.TextColor3 = C.SUBTEXT
+infoLbl.Font = Enum.Font.Gotham
+infoLbl.TextSize = 12
+infoLbl.TextXAlignment = Enum.TextXAlignment.Left
+infoLbl.TextYAlignment = Enum.TextYAlignment.Center
+
+pages[3] = ssPage
+
+
+-- ══════════════════════════════════════════════
+--  ESP SYSTEM
+-- ══════════════════════════════════════════════
+local ESP_ENABLED   = false
+local ESP_PLAYERS   = true
+local ESP_NPCS      = true
+local ESP_MERCHANTS = true
+local ESP_BROKERS   = true
+local ESP_TERMINALS = true
+local ESP_HEALTH    = true
+local ESP_NAMES     = true
+local ESP_DISTANCE  = true
+local ESP_CHAMS     = true
+local ESP_MAX_DIST  = 500
+local ESP_CHAMS_DIST = 120  -- Highlight only within this range (performance)
+
+local ESP_COLOR_PLR      = Color3.fromRGB(255, 80,  80)
+local ESP_COLOR_NPC      = Color3.fromRGB(255, 165,  0)
+local ESP_COLOR_MERCHANT = Color3.fromRGB(80,  255, 120)
+local ESP_COLOR_BROKER   = Color3.fromRGB(180,  80, 255)
+local ESP_COLOR_TERMINAL = Color3.fromRGB(80,  220, 255)
+
+local ESP_TYPE_LABEL = {
+    merchant = "SHOP",
+    broker   = "SELL / WORK",
+}
+local ESP_SHOW_HEALTH = { player=true, npc=true }
+
+local espObjects = {}
+local espConns   = {}
+
+local function RemoveESP(model)
+    local obj = espObjects[model]
+    if not obj then return end
+    pcall(function() obj.removeConn:Disconnect() end)
+    pcall(function() obj.hl:Destroy() end)
+    pcall(function() obj.bb:Destroy() end)
+    espObjects[model] = nil
+end
+
+local function AddESP(model, colorRef, typeKey)
+    if espObjects[model] then return end
+    if model == LocalPlayer.Character then return end
+    -- If it's already a BasePart (e.g. Terminal MeshPart), use it directly
+    local root
+    if model:IsA("BasePart") then
+        root = model
+    else
+        root = model:FindFirstChild("HumanoidRootPart")
+            or model.PrimaryPart
+            or model:FindFirstChildWhichIsA("BasePart")
+    end
+    if not root then return end
+
+    -- Players get Highlight (wall-hack), everything else gets SelectionBox (cheaper)
+    local hl
+    if typeKey == "player" then
+        hl = Instance.new("Highlight")
+        hl.FillTransparency    = 1
+        hl.OutlineTransparency = 0
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Adornee   = model
+        hl.Enabled   = false
+        hl.Parent    = workspace
+    else
+        hl = Instance.new("SelectionBox")
+        hl.LineThickness       = 0.07
+        hl.SurfaceTransparency = 1
+        hl.Adornee  = model
+        hl.Visible  = false
+        hl.Parent   = workspace
+    end
+
+    -- Billboard (AlwaysOnTop so text always shows through walls)
+    local bb = Instance.new("BillboardGui")
+    bb.Size        = UDim2.new(0,150,0,52)
+    bb.StudsOffset = Vector3.new(0,3.5,0)
+    bb.AlwaysOnTop = true
+    bb.Adornee     = root
+    bb.Enabled     = false
+    bb.Parent      = workspace
+
+    local function mkL(y, sz, col, bold)
+        local l = Instance.new("TextLabel", bb)
+        l.Size = UDim2.new(1,0,0,sz)
+        l.Position = UDim2.new(0,0,0,y)
+        l.BackgroundTransparency = 1
+        l.TextColor3 = col
+        l.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
+        l.TextSize = sz
+        l.TextStrokeTransparency = 0.3
+        l.TextStrokeColor3 = Color3.new(0,0,0)
+        l.Text = ""
+        return l
+    end
+
+    local typeL = mkL(0,  10, Color3.fromRGB(200,200,200), false)
+    local nameL = mkL(11, 13, Color3.new(1,1,1), true)
+    local hpL   = mkL(25, 11, Color3.fromRGB(100,255,100), true)
+    local distL = mkL(37, 10, Color3.fromRGB(180,180,180), false)
+
+    -- Cache to avoid redundant property sets
+    local lastDist   = -1
+    local lastHp     = ""
+    local lastName   = ""
+    local lastCol    = Color3.new()
+
+    local removeConn = model.AncestryChanged:Connect(function()
+        if not model.Parent then RemoveESP(model) end
+    end)
+
+    espObjects[model] = {
+        hl=hl, bb=bb, root=root,
+        typeL=typeL, nameL=nameL, hpL=hpL, distL=distL,
+        colorRef=colorRef, typeKey=typeKey,
+        removeConn=removeConn,
+        lastDist=lastDist, lastHp=lastHp,
+        lastName=lastName, lastCol=lastCol,
+    }
+end
+
+-- ── Shared heartbeat — dynamic rate ──
+-- Static objects (terminal/merchant/broker) update at 3fps
+-- Dynamic objects (player/npc) update at 10fps
+local espTickFast = 0
+local espTickSlow = 0
+RunService.Heartbeat:Connect(function(dt)
+    if not ESP_ENABLED then return end
+    espTickFast += dt
+    espTickSlow += dt
+    local doFast = espTickFast >= 0.10
+    local doSlow = espTickSlow >= 0.33
+    if not doFast and not doSlow then return end
+    if doFast then espTickFast = 0 end
+    if doSlow then espTickSlow = 0 end
+
+    local char   = LocalPlayer.Character
+    local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return end
+    local myPos  = myRoot.Position
+
+    for model, obj in pairs(espObjects) do
+        if not model.Parent or model == char then
+            RemoveESP(model) continue
+        end
+        -- Skip slow-rate objects on fast ticks
+        local isStatic = obj.typeKey == "terminal"
+            or obj.typeKey == "merchant"
+            or obj.typeKey == "broker"
+        if isStatic and not doSlow then continue end
+        if not isStatic and not doFast then continue end
+
+        local dist    = (obj.root.Position - myPos).Magnitude
+        local inRange = dist <= ESP_MAX_DIST
+        local inChams = dist <= ESP_CHAMS_DIST
+
+        obj.bb.Enabled = inRange
+        -- Chams only within CHAMS_DIST to save GPU
+        if obj.typeKey == "player" then
+            obj.hl.Enabled = inRange and ESP_CHAMS and inChams
+        else
+    
+        end
+
+        if not inRange then continue end
+
+        -- Color — only update when changed
+        local col = obj.colorRef()
+        if col ~= obj.lastCol then
+            obj.lastCol          = col
+            obj.nameL.TextColor3 = col
+            if obj.typeKey == "player" then
+                obj.hl.OutlineColor = col
+            else
+                obj.hl.Color3       = col
+                obj.hl.SurfaceColor3 = Color3.new(col.R*0.12, col.G*0.12, col.B*0.12)
+            end
+        end
+
+        -- Type label (static, set once effectively)
+        local lbl = ESP_TYPE_LABEL[obj.typeKey] or ""
+        obj.typeL.Text    = lbl
+        obj.typeL.Visible = ESP_NAMES and lbl ~= ""
+
+        -- Name — cached, walks up for generic model names
+        if ESP_NAMES then
+            local GENERIC = {Build=true,Model=true,Part=true,MeshPart=true,[""]= true}
+            local n = model:GetAttribute("DisplayName") or model:GetAttribute("NPCName")
+            if not n or GENERIC[n] then
+                local hum = model:FindFirstChildOfClass("Humanoid")
+                if hum and hum.DisplayName and hum.DisplayName ~= "" then
+                    n = hum.DisplayName
+                else
+                    -- Walk up until we get a non-generic name
+                    local cur = model
+                    while cur and (not n or GENERIC[n]) do
+                        n = cur.Name
+                        cur = cur.Parent
+                        if cur == workspace or cur == nil then break end
+                    end
+                end
+            end
+            if n ~= obj.lastName then
+                obj.lastName   = n
+                obj.nameL.Text = n or model.Name
+            end
+            obj.nameL.Visible = true
+        else
+            obj.nameL.Visible = false
+        end
+
+        -- Distance — only update when changed by 1+ studs
+        if ESP_DISTANCE then
+            local d = math.floor(dist)
+            if d ~= obj.lastDist then
+                obj.lastDist   = d
+                obj.distL.Text = d.."m"
+            end
+            obj.distL.Visible = true
+        else
+            obj.distL.Visible = false
+        end
+
+        -- Health — only for players/enemies, only when changed
+        if ESP_HEALTH and ESP_SHOW_HEALTH[obj.typeKey] then
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            if hum and hum.MaxHealth > 0 then
+                local pct = hum.Health / hum.MaxHealth
+                local hpStr = math.floor(hum.Health).."/"..math.floor(hum.MaxHealth)
+                if hpStr ~= obj.lastHp then
+                    obj.lastHp         = hpStr
+                    obj.hpL.Text       = hpStr
+                    obj.hpL.TextColor3 = Color3.fromRGB(
+                        math.floor((1-pct)*255), math.floor(pct*200), 0)
+                end
+                obj.hpL.Visible = true
+            else
+                obj.hpL.Visible = false
+            end
+        else
+            obj.hpL.Visible = false
+        end
+    end
+end)
+
+local function ClearAllESP()
+    for model in pairs(espObjects) do RemoveESP(model) end
+    for _, c in espConns do pcall(function() c:Disconnect() end) end
+    espConns = {}
+end
+
+local function WatchFolder(folder, colorRef, typeKey, checkFlag)
+    for _, child in folder:GetChildren() do
+        if child:IsA("Model") then
+            task.defer(function() AddESP(child, colorRef, typeKey) end)
+        end
+    end
+    local ca = folder.ChildAdded:Connect(function(child)
+        if ESP_ENABLED and checkFlag() and child:IsA("Model") then
+            task.defer(function() AddESP(child, colorRef, typeKey) end)
+        end
+    end)
+    local cr = folder.ChildRemoved:Connect(function(child) RemoveESP(child) end)
+    table.insert(espConns, ca)
+    table.insert(espConns, cr)
+end
+
+local function StartESP()
+    ClearAllESP()
+
+    -- ── Players ──
+    if ESP_PLAYERS then
+        for _, plr in Players:GetPlayers() do
+            if plr ~= LocalPlayer and plr.Character then
+                task.defer(function() AddESP(plr.Character, function() return ESP_COLOR_PLR end, "player") end)
+            end
+        end
+        for _, plr in Players:GetPlayers() do
+            if plr == LocalPlayer then continue end
+            local cc = plr.CharacterAdded:Connect(function(char)
+                if ESP_ENABLED and ESP_PLAYERS then
+                    task.defer(function() AddESP(char, function() return ESP_COLOR_PLR end, "player") end)
+                end
+            end)
+            table.insert(espConns, cc)
+        end
+        table.insert(espConns, Players.PlayerAdded:Connect(function(plr)
+            if not ESP_ENABLED or not ESP_PLAYERS then return end
+            local cc = plr.CharacterAdded:Connect(function(char)
+                task.defer(function() AddESP(char, function() return ESP_COLOR_PLR end, "player") end)
+            end)
+            table.insert(espConns, cc)
+        end))
+    end
+
+    -- ── Enemy NPCs ──
+    if ESP_NPCS then
+        -- Primary: NPCs subfolders (Hostile, Custom) — skip Other (merchants/brokers)
+        local npcsFolder = workspace:FindFirstChild("NPCs")
+        if npcsFolder then
+            for _, sub in npcsFolder:GetChildren() do
+                if sub:IsA("Folder") and sub.Name ~= "Other" then
+                    WatchFolder(sub, function() return ESP_COLOR_NPC end, "npc", function() return ESP_NPCS end)
+                end
+            end
+            table.insert(espConns, npcsFolder.ChildAdded:Connect(function(sub)
+                if sub:IsA("Folder") and sub.Name ~= "Other" then
+                    WatchFolder(sub, function() return ESP_COLOR_NPC end, "npc", function() return ESP_NPCS end)
+                end
+            end))
+        end
+        -- LoreNPCs folder (Scourge, Wick, Blitz — confirmed in scanner)
+        local loreFolder = workspace:FindFirstChild("LoreNPCs")
+        if loreFolder then
+            WatchFolder(loreFolder, function() return ESP_COLOR_NPC end, "npc", function() return ESP_NPCS end)
+        end
+        -- CollectionService tags
+        for _, npc in CollectionService:GetTagged("NPC") do
+            if npc:IsDescendantOf(workspace) and npc:IsA("Model") then
+                task.defer(function() AddESP(npc, function() return ESP_COLOR_NPC end, "npc") end)
+            end
+        end
+        for _, npc in CollectionService:GetTagged("ActiveCharacter") do
+            if npc:IsDescendantOf(workspace) and npc:IsA("Model") then
+                task.defer(function() AddESP(npc, function() return ESP_COLOR_NPC end, "npc") end)
+            end
+        end
+        table.insert(espConns, CollectionService:GetInstanceAddedSignal("NPC"):Connect(function(npc)
+            if ESP_ENABLED and ESP_NPCS and npc:IsA("Model") then
+                task.defer(function() AddESP(npc, function() return ESP_COLOR_NPC end, "npc") end)
+            end
+        end))
+        table.insert(espConns, CollectionService:GetInstanceAddedSignal("ActiveCharacter"):Connect(function(npc)
+            if ESP_ENABLED and ESP_NPCS and npc:IsA("Model") then
+                task.defer(function() AddESP(npc, function() return ESP_COLOR_NPC end, "npc") end)
+            end
+        end))
+        table.insert(espConns, CollectionService:GetInstanceRemovedSignal("NPC"):Connect(RemoveESP))
+        table.insert(espConns, CollectionService:GetInstanceRemovedSignal("ActiveCharacter"):Connect(RemoveESP))
+        local arenaFolder = workspace:FindFirstChild("Arena")
+        if arenaFolder then
+            WatchFolder(arenaFolder, function() return ESP_COLOR_NPC end, "npc", function() return ESP_NPCS end)
+        end
+        -- Chars folder (player chars in world, separate from Players service)
+        local charsFolder = workspace:FindFirstChild("Chars")
+        if charsFolder then
+            -- Only add if not a real player
+            for _, m in charsFolder:GetChildren() do
+                if m:IsA("Model") then
+                    local isPlayer = false
+                    for _, p in Players:GetPlayers() do
+                        if p.Character == m then isPlayer=true break end
+                    end
+                    if not isPlayer then
+                        task.defer(function() AddESP(m, function() return ESP_COLOR_NPC end, "npc") end)
+                    end
+                end
+            end
+        end
+    end
+
+    -- ── Merchants + Brokers — both in NPCs.Other, split by name ──
+    if ESP_MERCHANTS or ESP_BROKERS then
+        local npcsOther = workspace:FindFirstChild("NPCs") and workspace.NPCs:FindFirstChild("Other")
+        local function classifyAndAdd(obj)
+            if not obj:IsA("Model") then return end
+            local n = obj.Name:lower()
+            if n:find("broker") and ESP_BROKERS then
+                task.defer(function() AddESP(obj, function() return ESP_COLOR_BROKER end, "broker") end)
+            elseif (n:find("merchant") or n:find("vendor")) and ESP_MERCHANTS then
+                task.defer(function() AddESP(obj, function() return ESP_COLOR_MERCHANT end, "merchant") end)
+            end
+        end
+        -- Also scan via Merchants tag (confirmed x21 in scanner)
+        for _, obj in CollectionService:GetTagged("Merchants") do
+            if obj:IsDescendantOf(workspace) then classifyAndAdd(obj) end
+        end
+        table.insert(espConns, CollectionService:GetInstanceAddedSignal("Merchants"):Connect(function(obj)
+            if ESP_ENABLED then classifyAndAdd(obj) end
+        end))
+        if npcsOther then
+            for _, obj in npcsOther:GetChildren() do classifyAndAdd(obj) end
+            table.insert(espConns, npcsOther.ChildAdded:Connect(function(obj)
+                if ESP_ENABLED then classifyAndAdd(obj) end
+            end))
+            table.insert(espConns, npcsOther.ChildRemoved:Connect(RemoveESP))
+        end
+    end
+
+    -- ── Terminals — workspace.Terminals folder, MeshParts named "Terminal" ──
+    -- Confirmed from scanner: workspace.Terminals is a Folder containing MeshParts
+    -- Each terminal = MeshPart with ProximityPrompt "OpenTerminal" inside
+    if ESP_TERMINALS then
+        local terminalsFolder = workspace:FindFirstChild("Terminals")
+        if terminalsFolder then
+            for _, obj in terminalsFolder:GetChildren() do
+                if obj.Name == "Terminal" then
+                    task.defer(function()
+                        AddESP(obj, function() return ESP_COLOR_TERMINAL end, "terminal")
+                    end)
+                end
+            end
+            -- Watch for terminals added mid-game
+            table.insert(espConns, terminalsFolder.ChildAdded:Connect(function(obj)
+                if ESP_ENABLED and ESP_TERMINALS and obj.Name == "Terminal" then
+                    task.defer(function()
+                        AddESP(obj, function() return ESP_COLOR_TERMINAL end, "terminal")
+                    end)
+                end
+            end))
+            table.insert(espConns, terminalsFolder.ChildRemoved:Connect(RemoveESP))
+        end
+    end
+end
+
+
+-- ── Smart type toggles — add or remove only that type, no full restart ──
+local function RemoveByType(typeKey)
+    for model, obj in pairs(espObjects) do
+        if obj.typeKey == typeKey then RemoveESP(model) end
+    end
+end
+
+local function AddPlayers()
+    for _, plr in Players:GetPlayers() do
+        if plr ~= LocalPlayer and plr.Character then
+            task.defer(function() AddESP(plr.Character, function() return ESP_COLOR_PLR end, "player") end)
+        end
+    end
+end
+
+local function AddNPCs()
+    local npcsFolder = workspace:FindFirstChild("NPCs")
+    if npcsFolder then
+        for _, sub in npcsFolder:GetChildren() do
+            if sub:IsA("Folder") and sub.Name ~= "Other" then
+                for _, child in sub:GetChildren() do
+                    if child:IsA("Model") then
+                        task.defer(function() AddESP(child, function() return ESP_COLOR_NPC end, "npc") end)
+                    end
+                end
+            end
+        end
+    end
+    local loreFolder = workspace:FindFirstChild("LoreNPCs")
+    if loreFolder then
+        for _, child in loreFolder:GetChildren() do
+            if child:IsA("Model") then
+                task.defer(function() AddESP(child, function() return ESP_COLOR_NPC end, "npc") end)
+            end
+        end
+    end
+    for _, npc in CollectionService:GetTagged("ActiveCharacter") do
+        if npc:IsDescendantOf(workspace) and npc:IsA("Model") then
+            task.defer(function() AddESP(npc, function() return ESP_COLOR_NPC end, "npc") end)
+        end
+    end
+end
+
+local function AddMerchantsAndBrokers()
+    local function classifyAndAdd(obj)
+        if not obj:IsA("Model") then return end
+        local n = obj.Name:lower()
+        if n:find("broker") and ESP_BROKERS then
+            task.defer(function() AddESP(obj, function() return ESP_COLOR_BROKER end, "broker") end)
+        elseif (n:find("merchant") or n:find("vendor")) and ESP_MERCHANTS then
+            task.defer(function() AddESP(obj, function() return ESP_COLOR_MERCHANT end, "merchant") end)
+        end
+    end
+    for _, obj in CollectionService:GetTagged("Merchants") do
+        if obj:IsDescendantOf(workspace) then classifyAndAdd(obj) end
+    end
+    local npcsOther = workspace:FindFirstChild("NPCs") and workspace.NPCs:FindFirstChild("Other")
+    if npcsOther then
+        for _, obj in npcsOther:GetChildren() do classifyAndAdd(obj) end
+    end
+end
+
+local function AddTerminals()
+    local terminalsFolder = workspace:FindFirstChild("Terminals")
+    if terminalsFolder then
+        for _, obj in terminalsFolder:GetChildren() do
+            if obj.Name == "Terminal" then
+                task.defer(function() AddESP(obj, function() return ESP_COLOR_TERMINAL end, "terminal") end)
+            end
+        end
+    end
+end
+
+-- ── ESP PAGE ──
+local espPage = Instance.new("Frame", content)
+espPage.Size = UDim2.new(1,0,1,0)
+espPage.BackgroundTransparency = 1
+espPage.Visible = false
+
+local espScroll = Instance.new("ScrollingFrame", espPage)
+espScroll.Size = UDim2.new(1,0,1,0)
+espScroll.BackgroundTransparency = 1
+espScroll.BorderSizePixel = 0
+espScroll.ScrollBarThickness = 3
+espScroll.ScrollBarImageColor3 = C.ACCENT
+espScroll.CanvasSize = UDim2.new(0,0,0,820)
+
+MakeHeader(espScroll, 8, "ESP / CHAMS")
+local espRow = MakeRow(espScroll, 34, "👁", "ESP Enabled")
+MakePill(espRow,-56,11,false,function(s)
+    ESP_ENABLED = s
+    if not s then ClearAllESP() else StartESP() end
+end)
+
+MakeHeader(espScroll, 86, "ENTITY TYPES")
+local espPlrRow = MakeRow(espScroll, 110, "🔴", "Players")
+MakePill(espPlrRow,-56,11,true,function(s) ESP_PLAYERS=s if ESP_ENABLED then if s then AddPlayers() else RemoveByType("player") end end end)
+
+local espNpcRow = MakeRow(espScroll, 156, "🟠", "Enemy NPCs")
+MakePill(espNpcRow,-56,11,true,function(s) ESP_NPCS=s if ESP_ENABLED then if s then AddNPCs() else RemoveByType("npc") end end end)
+
+local espMchRow = MakeRow(espScroll, 202, "🟢", "Merchants  [M]")
+MakePill(espMchRow,-56,11,true,function(s) ESP_MERCHANTS=s if ESP_ENABLED then if s then AddMerchantsAndBrokers() else RemoveByType("merchant") end end end)
+
+local espBrkRow = MakeRow(espScroll, 248, "🟣", "Brokers  [B]")
+MakePill(espBrkRow,-56,11,true,function(s) ESP_BROKERS=s if ESP_ENABLED then if s then AddMerchantsAndBrokers() else RemoveByType("broker") end end end)
+
+local espTrmRow = MakeRow(espScroll, 294, "🔵", "Terminals  [T]")
+MakePill(espTrmRow,-56,11,true,function(s) ESP_TERMINALS=s if ESP_ENABLED then if s then AddTerminals() else RemoveByType("terminal") end end end)
+
+MakeHeader(espScroll, 346, "INFO DISPLAY")
+local espHpRow  = MakeRow(espScroll, 370, "❤", "Health  (Players + Enemies)")
+MakePill(espHpRow,-56,11,true,function(s) ESP_HEALTH=s end)
+
+local espNmRow  = MakeRow(espScroll, 416, "🏷", "Names + Labels")
+MakePill(espNmRow,-56,11,true,function(s) ESP_NAMES=s end)
+
+local espDstRow = MakeRow(espScroll, 462, "📏", "Distance")
+MakePill(espDstRow,-56,11,true,function(s) ESP_DISTANCE=s end)
+
+local espChmRow = MakeRow(espScroll, 508, "🔲", "Box Outline (Chams)")
+MakePill(espChmRow,-56,11,true,function(s) ESP_CHAMS=s end)
+
+-- Chams distance slider (lower = less lag)
+MakeSlider(espScroll, 554, "Chams Range", 30, 300, 120, function(v) ESP_CHAMS_DIST=v end)
+
+MakeSlider(espScroll, 622, "Max Distance", 50, 1500, 500, function(v) ESP_MAX_DIST=v end)
+
+-- Color pickers
+local PRESET_COLORS = {
+    Color3.fromRGB(255,80,80),   Color3.fromRGB(255,165,0),
+    Color3.fromRGB(255,230,50),  Color3.fromRGB(80,255,120),
+    Color3.fromRGB(80,220,255),  Color3.fromRGB(120,140,255),
+    Color3.fromRGB(180,80,255),  Color3.fromRGB(255,120,180),
+    Color3.fromRGB(255,255,255), Color3.fromRGB(160,160,160),
+}
+
+local function MakeColorPicker(parent, yPos, label, getColor, setColor)
+    local lbl2 = Instance.new("TextLabel", parent)
+    lbl2.Size = UDim2.new(0,68,0,20)
+    lbl2.Position = UDim2.new(0,8,0,yPos+2)
+    lbl2.BackgroundTransparency = 1
+    lbl2.Text = label
+    lbl2.TextColor3 = C.TEXT
+    lbl2.Font = Enum.Font.GothamSemibold
+    lbl2.TextSize = 10
+    lbl2.TextXAlignment = Enum.TextXAlignment.Left
+    local strokes = {}
+    for i, col in PRESET_COLORS do
+        local btn = Instance.new("TextButton", parent)
+        btn.Size = UDim2.new(0,20,0,20)
+        btn.Position = UDim2.new(0, 78+(i-1)*23, 0, yPos+1)
+        btn.BackgroundColor3 = col
+        btn.BorderSizePixel = 0
+        btn.Text = ""
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0,4)
+        local stroke = Instance.new("UIStroke", btn)
+        stroke.Color = Color3.new(1,1,1)
+        stroke.Thickness = 2
+        stroke.Enabled = (col == getColor())
+        table.insert(strokes, {stroke=stroke, col=col})
+        btn.MouseButton1Click:Connect(function()
+            setColor(col)
+            for _, s in strokes do s.stroke.Enabled = (s.col == col) end
+            -- No restart needed — heartbeat picks up new color on next tick
+        end)
+    end
+end
+
+local chHdr = Instance.new("TextLabel", espScroll)
+chHdr.Size = UDim2.new(1,-16,0,16)
+chHdr.Position = UDim2.new(0,8,0,700)
+chHdr.BackgroundTransparency = 1
+chHdr.Text = "ESP COLORS"
+chHdr.TextColor3 = C.SUBTEXT
+chHdr.Font = Enum.Font.GothamBold
+chHdr.TextSize = 10
+chHdr.TextXAlignment = Enum.TextXAlignment.Left
+
+MakeColorPicker(espScroll, 720, "Players",   function() return ESP_COLOR_PLR      end, function(c) ESP_COLOR_PLR=c      end)
+MakeColorPicker(espScroll, 744, "Enemies",   function() return ESP_COLOR_NPC      end, function(c) ESP_COLOR_NPC=c      end)
+MakeColorPicker(espScroll, 768, "Merchants", function() return ESP_COLOR_MERCHANT end, function(c) ESP_COLOR_MERCHANT=c end)
+MakeColorPicker(espScroll, 792, "Brokers",   function() return ESP_COLOR_BROKER   end, function(c) ESP_COLOR_BROKER=c   end)
+MakeColorPicker(espScroll, 816, "Terminals", function() return ESP_COLOR_TERMINAL end, function(c) ESP_COLOR_TERMINAL=c end)
+
+-- ── TELEPORT TO NEAREST section ──
+local tpHdr = Instance.new("TextLabel", espScroll)
+tpHdr.Size = UDim2.new(1,-16,0,16)
+tpHdr.Position = UDim2.new(0,8,0,844)
+tpHdr.BackgroundTransparency = 1
+tpHdr.Text = "TELEPORT TO NEAREST"
+tpHdr.TextColor3 = C.SUBTEXT
+tpHdr.Font = Enum.Font.GothamBold
+tpHdr.TextSize = 10
+tpHdr.TextXAlignment = Enum.TextXAlignment.Left
+
+local function MakeTpBtn(parent, yPos, label, typeKey)
+    local btn = Instance.new("TextButton", parent)
+    btn.Size = UDim2.new(1,-16,0,36)
+    btn.Position = UDim2.new(0,8,0,yPos)
+    btn.BackgroundColor3 = C.ROW
+    btn.BorderSizePixel = 0
+    btn.Text = "⚡  TP to Nearest "..label
+    btn.TextColor3 = C.ACCENT
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0,8)
+    btn.MouseButton1Click:Connect(function()
+        local char = LocalPlayer.Character
+        local myRoot = char and char:FindFirstChild("HumanoidRootPart")
+        if not myRoot then return end
+
+        local best, bestDist = nil, math.huge
+        for model, obj in pairs(espObjects) do
+            if obj.typeKey == typeKey and model.Parent then
+                local d = (obj.root.Position - myRoot.Position).Magnitude
+                if d < bestDist then best = obj.root bestDist = d end
+            end
+        end
+        if not best then return end
+
+        local targetPos = best.Position
+        local rayParams = RaycastParams.new()
+        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+        rayParams.FilterDescendantsInstances = {char, best.Parent}
+
+        -- Build angle list starting from NPC's front, then sweep outward
+        -- So we always try "in front of them" first before trying sides
+        local npcLook  = best.CFrame.LookVector
+        local startDeg = math.deg(math.atan2(npcLook.X, npcLook.Z))
+        -- Sweep order: front, slight left, slight right, more left, more right, behind
+        local sweepOffsets = {0, -30, 30, -60, 60, -90, 90, -135, 135, 180}
+
+        local found = nil
+        for _, dist in {5, 8, 10, 13} do
+            if found then break end
+            for _, offset in sweepOffsets do
+                local rad = math.rad(startDeg + offset)
+                local dir = Vector3.new(math.sin(rad), 0, math.cos(rad))
+                local candidate = targetPos + dir * dist + Vector3.new(0, 6, 0)
+
+                local floorHit = workspace:Raycast(candidate, Vector3.new(0, -14, 0), rayParams)
+                if not floorHit then continue end
+                if floorHit.Normal.Y < 0.85 then continue end
+
+                local floorY   = floorHit.Position.Y
+                local standPos = Vector3.new(candidate.X, floorY + 3, candidate.Z)
+
+                local wallCheck = workspace:Raycast(
+                    targetPos + Vector3.new(0, 2, 0), dir * dist, rayParams)
+                if wallCheck then continue end
+
+                local ceilCheck = workspace:Raycast(standPos, Vector3.new(0, 5, 0), rayParams)
+                if ceilCheck then continue end
+
+                found = CFrame.new(standPos, Vector3.new(targetPos.X, standPos.Y, targetPos.Z))
+                break
+            end
+        end
+
+        -- Last resort fallback: drop onto target from above
+        if not found then
+            local fallHit = workspace:Raycast(
+                targetPos + Vector3.new(0, 10, 0), Vector3.new(0, -15, 0), rayParams)
+            local fallY = fallHit and fallHit.Position.Y or targetPos.Y
+            found = CFrame.new(Vector3.new(targetPos.X, fallY + 3, targetPos.Z))
+        end
+
+        local destCF = found
+        local hum = char:FindFirstChildOfClass("Humanoid")
+
+        -- Kill parkour + freeze humanoid
+        pcall(function() char:SetAttribute("CanParkourMove", false) end)
+        pcall(function() char:SetAttribute("Parkour", false) end)
+        if hum then hum.WalkSpeed = 0 hum.JumpPower = 0 end
+
+        -- Anchor root — physics simulation cannot fight an anchored part
+        local wasAnchored   = myRoot.Anchored
+        myRoot.Anchored     = true
+        myRoot.Velocity     = Vector3.zero
+        myRoot.RotVelocity  = Vector3.zero
+        myRoot.CFrame       = destCF
+
+        -- Hold for 12 stepped frames (~0.2s) so server confirms new position
+        local ticks = 0
+        local holdConn
+        holdConn = RunService.Stepped:Connect(function()
+            ticks += 1
+            myRoot.CFrame   = destCF   -- keep hammering position
+            myRoot.Velocity = Vector3.zero
+            if ticks >= 12 then
+                holdConn:Disconnect()
+                myRoot.Anchored = wasAnchored
+                if hum then hum.WalkSpeed = 16 hum.JumpPower = 50 end
+                pcall(function() char:SetAttribute("CanParkourMove", true) end)
+                pcall(function() char:SetAttribute("Parkour", false) end)
+            end
+        end)
+    end)
+end
+
+MakeTpBtn(espScroll, 864,  "Merchant", "merchant")
+MakeTpBtn(espScroll, 906,  "Broker",   "broker")
+MakeTpBtn(espScroll, 948,  "Terminal", "terminal")
+
+espScroll.CanvasSize = UDim2.new(0,0,0,994)
+
+pages[4] = espPage
+
+-- ══════════════════════════════════════════════
+--  ANTI-AFK
+-- ══════════════════════════════════════════════
+local ANTIAFK_ENABLED = false
+local antiAfkConn
+
+local VirtualUser = game:GetService("VirtualUser")
+game:GetService("Players").LocalPlayer.Idled:Connect(function()
+    if ANTIAFK_ENABLED then
+        VirtualUser:Button2Down(Vector2.new(0,0), workspace.CurrentCamera.CFrame)
+        task.wait(0.1)
+        VirtualUser:Button2Up(Vector2.new(0,0), workspace.CurrentCamera.CFrame)
+    end
+end)
+
+-- Secondary loop: tiny camera nudge every 4 mins as backup
+local function StartAntiAfk()
+    if antiAfkConn then antiAfkConn:Disconnect() end
+    local t = 0
+    antiAfkConn = RunService.Heartbeat:Connect(function(dt)
+        if not ANTIAFK_ENABLED then return end
+        t += dt
+        if t >= 240 then -- every 4 minutes
+            t = 0
+            VirtualUser:Button2Down(Vector2.new(0,0), workspace.CurrentCamera.CFrame)
+            task.wait(0.1)
+            VirtualUser:Button2Up(Vector2.new(0,0), workspace.CurrentCamera.CFrame)
+        end
+    end)
+end
+
+local afkPage = Instance.new("Frame", content)
+afkPage.Size = UDim2.new(1,0,1,0)
+afkPage.BackgroundTransparency = 1
+afkPage.Visible = false
+
+MakeHeader(afkPage, 8, "ANTI-AFK")
+
+local afkRow = MakeRow(afkPage, 34, "⏰", "Anti-AFK")
+MakePill(afkRow,-56,11,false,function(s)
+    ANTIAFK_ENABLED = s
+    if s then StartAntiAfk()
+    else if antiAfkConn then antiAfkConn:Disconnect() end end
+end)
+
+-- Status card
+local afkInfo = Instance.new("Frame", afkPage)
+afkInfo.Size = UDim2.new(1,-16,0,80)
+afkInfo.Position = UDim2.new(0,8,0,90)
+afkInfo.BackgroundColor3 = C.ROW
+afkInfo.BorderSizePixel = 0
+Instance.new("UICorner", afkInfo).CornerRadius = UDim.new(0,8)
+
+local afkLbl = Instance.new("TextLabel", afkInfo)
+afkLbl.Size = UDim2.new(1,-16,1,0)
+afkLbl.Position = UDim2.new(0,8,0,0)
+afkLbl.BackgroundTransparency = 1
+afkLbl.Text = "Prevents Roblox from kicking\nyou after inactivity.\n\nUses VirtualUser to simulate\ninput every 4 minutes."
+afkLbl.TextColor3 = C.SUBTEXT
+afkLbl.Font = Enum.Font.Gotham
+afkLbl.TextSize = 12
+afkLbl.TextXAlignment = Enum.TextXAlignment.Left
+afkLbl.TextYAlignment = Enum.TextYAlignment.Center
+
+pages[5] = afkPage
+
+-- ══════════════════════════════════════════════
+--  EXTRAS: MISC CHEATS (source-accurate)
+-- ══════════════════════════════════════════════
+
+-- Grab the real remotes the game uses (from source)
+local GameRemotes = {}
+pcall(function()
+    local Events = ReplicatedStorage:WaitForChild("Events", 3)
+    if Events then
+        local PlayerEvents = Events:WaitForChild("Player", 3)
+        if PlayerEvents then
+            GameRemotes.Ragdoll = PlayerEvents:FindFirstChild("Ragdoll")
+        end
+        local LootEvents = Events:WaitForChild("Loot", 3)
+        if LootEvents then
+            GameRemotes.Minigame       = LootEvents:FindFirstChild("Minigame")
+            GameRemotes.MinigameResult = LootEvents:FindFirstChild("MinigameResult")
+            GameRemotes.LootObject     = LootEvents:FindFirstChild("LootObject")
+        end
+    end
+end)
+
+-- AttributeSpoof table — intercepts GetAttribute via hookmetamethod
+local AttributeSpoof = {}
+
+-- ── NAMECALL HOOK (No Ragdoll, No Fall, Inf Stamina spoof) ──
+local NO_RAGDOLL  = false
+local NO_FALL     = false
+local INF_STAMINA = false
+local NO_DOWNED   = false
+
+local OldNamecall
+pcall(function()
+    OldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+        local method = getnamecallmethod()
+        local args = {...}
+
+        if not checkcaller() then
+            if method == "FireServer" then
+                if self.Name == "Ragdoll" and NO_RAGDOLL then return end
+                if self.Name == "Damage" and NO_FALL then
+                    if args[1] ~= 1000 then return end
+                end
+            elseif method == "GetAttribute" then
+                if AttributeSpoof[self] and AttributeSpoof[self].Key == args[1] then
+                    return AttributeSpoof[self].Value
+                end
+            elseif method == "SetAttribute" then
+                if self == LocalPlayer.Character and args[1] == "Downed" and NO_DOWNED then
+                    return
+                end
+            end
+        end
+
+        return OldNamecall(self, ...)
+    end)
+end)
+
+-- ── INFINITE STAMINA — spoofs PlayerGui Stamina attribute ──
+-- Spoof table supports multiple keys
+local staminaSpoofActive = false
+local function SetInfStamina(enabled)
+    INF_STAMINA = enabled
+    staminaSpoofActive = enabled
+    -- Directly set the PlayerGui attributes (confirmed from scanner)
+    if enabled then
+        PlayerGui:SetAttribute("Stamina", 100)
+        -- Hook GetAttribute to always return 100 for Stamina
+        AttributeSpoof[PlayerGui] = {Key = "Stamina", Value = 100}
+    else
+        AttributeSpoof[PlayerGui] = nil
+    end
+end
+
+-- ── MORE STAMINA — keep stamina above 50 by setting attribute directly ──
+local moreStaminaConn
+local function SetMoreStamina(enabled)
+    if moreStaminaConn then moreStaminaConn:Disconnect() end
+    if not enabled then return end
+    moreStaminaConn = RunService.Heartbeat:Connect(function()
+        -- Confirmed from scanner: Stamina is a PlayerGui attribute
+        local cur = PlayerGui:GetAttribute("Stamina")
+        if cur and cur < 40 then
+            pcall(function() PlayerGui:SetAttribute("Stamina", 80) end)
+        end
+        -- Also keep Hunger and Thirst topped up as bonus
+        local hunger = PlayerGui:GetAttribute("Hunger")
+        if hunger and hunger < 30 then
+            pcall(function() PlayerGui:SetAttribute("Hunger", 80) end)
+        end
+        local thirst = PlayerGui:GetAttribute("Thirst")
+        if thirst and thirst < 30 then
+            pcall(function() PlayerGui:SetAttribute("Thirst", 80) end)
+        end
+    end)
+end
+
+-- ── NO RAGDOLL — via namecall hook above + disable constraints ──
+local ragdollConn
+local function SetNoRagdoll(enabled)
+    NO_RAGDOLL = enabled
+    -- NO_RAGDOLL flag is checked in namecall hook to block Events.Player.Ragdoll remote
+    if ragdollConn then ragdollConn:Disconnect() end
+    if not enabled then return end
+    ragdollConn = RunService.Heartbeat:Connect(function()
+        local char = LocalPlayer.Character
+        if not char then return end
+        -- Also set Ragdolled attribute to false (seen in NPC samples: Ragdolled=true)
+        pcall(function() char:SetAttribute("Ragdolled", false) end)
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum and hum:GetState() == Enum.HumanoidStateType.Ragdoll then
+            pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+        end
+    end)
+end
+
+-- ── NO FALL DAMAGE — via namecall hook ──
+local function SetNoFall(enabled)
+    NO_FALL = enabled
+end
+
+-- ── INSTANT INTERACT ──
+local INSTANT_INTERACT = false
+local ProximityPromptService = game:GetService("ProximityPromptService")
+ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt)
+    if INSTANT_INTERACT then
+        pcall(function() fireproximityprompt(prompt) end)
+    end
+end)
+
+-- ── AUTO LOCKPICK — listener set up ONCE to prevent stacking ──
+local AUTO_LOCKPICK = false
+local lockpickConn
+
+if GameRemotes.Minigame then
+    GameRemotes.Minigame.OnClientEvent:Connect(function(minigame)
+        if AUTO_LOCKPICK and GameRemotes.MinigameResult then
+            pcall(function() GameRemotes.MinigameResult:FireServer(minigame, true) end)
+        end
+    end)
+end
+
+local function SetLockpick(enabled)
+    AUTO_LOCKPICK = enabled
+    if lockpickConn then lockpickConn:Disconnect() end
+    if not enabled then return end
+    lockpickConn = ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt)
+        if not AUTO_LOCKPICK then return end
+        local name = (prompt.ActionText or ""):lower()
+        if name:find("lock") or name:find("pick") or name:find("unlock") then
+            pcall(function() fireproximityprompt(prompt) end)
+        end
+    end)
+end
+
+-- ══════════════════════════════════════════════
+--  GUN MODS — no recoil, no spread, fast velocity
+-- ══════════════════════════════════════════════
+local GUN_MODS_ENABLED = false
+local patchedGuns = setmetatable({}, {__mode = "k"})
+
+local function PatchGunSettings(s)
+    pcall(function()
+        if rawget(s, "Firing") then
+            s.Firing.Recoil       = NumberRange.new(0, 0)
+            s.Firing.Kickback     = 0
+            s.Firing.AimedKickback= 0
+            s.Firing.Spread       = 0
+            s.Firing.AimedSpread  = 0
+            s.Firing.Shake        = 0
+            s.Firing.DamageDropOff= NumberRange.new(0, 0)
+            s.Firing.DropOffModifier = 0
+            s.Firing.Velocity     = 9999
+            s.Firing.MaxRange     = 99999
+            s.Firing.Penetration  = 99999
+        end
+        if rawget(s, "Modes") and s.Modes[1] then
+            s.Modes[1].Automatic  = true
+        end
+    end)
+end
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        pcall(function()
+            if GUN_MODS_ENABLED then
+                if getgc then
+                    for _, v in next, getgc(true) do
+                        if type(v) == "table" then
+                            local ok1, f = pcall(rawget, v, "Firing")
+                            local ok2, m = pcall(rawget, v, "Modes")
+                            if ok1 and ok2 and f and m and not patchedGuns[v] then
+                                patchedGuns[v] = true
+                                PatchGunSettings(v)
+                            end
+                        end
+                    end
+                end
+            else
+                patchedGuns = setmetatable({}, {__mode = "k"})
+            end
+        end)
+    end
+end)
+
+-- ══════════════════════════════════════════════
+--  FULL BRIGHT + NO FOG
+-- ══════════════════════════════════════════════
+local FULLBRIGHT_ENABLED = false
+local origLighting = {}
+
+local function SetFullBright(enabled)
+    FULLBRIGHT_ENABLED = enabled
+    local Lighting = game:GetService("Lighting")
+    if enabled then
+        origLighting.Brightness  = Lighting.Brightness
+        origLighting.ClockTime   = Lighting.ClockTime
+        origLighting.FogEnd      = Lighting.FogEnd
+        origLighting.FogStart    = Lighting.FogStart
+        origLighting.GlobalShadows = Lighting.GlobalShadows
+        Lighting.Brightness      = 2
+        Lighting.ClockTime       = 14
+        Lighting.FogEnd          = 100000
+        Lighting.FogStart        = 100000
+        Lighting.GlobalShadows   = false
+        for _, fx in Lighting:GetChildren() do
+            if fx:IsA("BlurEffect") or fx:IsA("DepthOfFieldEffect")
+            or fx:IsA("SunRaysEffect") or fx:IsA("ColorCorrectionEffect")
+            or fx:IsA("Atmosphere") then
+                fx.Enabled = false
+            end
+        end
+    else
+        Lighting.Brightness    = origLighting.Brightness    or 1
+        Lighting.ClockTime     = origLighting.ClockTime     or 14
+        Lighting.FogEnd        = origLighting.FogEnd        or 100000
+        Lighting.FogStart      = origLighting.FogStart      or 0
+        Lighting.GlobalShadows = origLighting.GlobalShadows ~= nil and origLighting.GlobalShadows or true
+        for _, fx in Lighting:GetChildren() do
+            if fx:IsA("BlurEffect") or fx:IsA("DepthOfFieldEffect")
+            or fx:IsA("SunRaysEffect") or fx:IsA("ColorCorrectionEffect")
+            or fx:IsA("Atmosphere") then
+                fx.Enabled = true
+            end
+        end
+    end
+end
+
+-- ── GUN MODS PAGE ──
+local gunPage = Instance.new("Frame", content)
+gunPage.Size = UDim2.new(1,0,1,0)
+gunPage.BackgroundTransparency = 1
+gunPage.Visible = false
+
+MakeHeader(gunPage, 8, "GUN MODS")
+
+local gmRow = MakeRow(gunPage, 34, "🔫", "No Recoil / No Spread")
+MakePill(gmRow, -56, 11, false, function(s)
+    GUN_MODS_ENABLED = s
+    if not s then patchedGuns = setmetatable({}, {__mode="k"}) end
+end)
+
+local fbRow = MakeRow(gunPage, 80, "☀", "Full Bright + No Fog")
+MakePill(fbRow, -56, 11, false, function(s) SetFullBright(s) end)
+
+local gunInfo = Instance.new("Frame", gunPage)
+gunInfo.Size = UDim2.new(1,-16,0,100)
+gunInfo.Position = UDim2.new(0,8,0,136)
+gunInfo.BackgroundColor3 = C.ROW
+gunInfo.BorderSizePixel = 0
+Instance.new("UICorner", gunInfo).CornerRadius = UDim.new(0,8)
+
+local gunInfoLbl = Instance.new("TextLabel", gunInfo)
+gunInfoLbl.Size = UDim2.new(1,-16,1,0)
+gunInfoLbl.Position = UDim2.new(0,8,0,0)
+gunInfoLbl.BackgroundTransparency = 1
+gunInfoLbl.Text = "No Recoil: zeroes kickback, spread\nand shake on all gun settings tables.\n\nFull Bright: max brightness, removes\nfog, shadows and lighting effects."
+gunInfoLbl.TextColor3 = C.SUBTEXT
+gunInfoLbl.Font = Enum.Font.Gotham
+gunInfoLbl.TextSize = 11
+gunInfoLbl.TextXAlignment = Enum.TextXAlignment.Left
+gunInfoLbl.TextYAlignment = Enum.TextYAlignment.Center
+
+-- ── EXTRAS PAGE UI ──
+local extPage = Instance.new("Frame", content)
+extPage.Size = UDim2.new(1,0,1,0)
+extPage.BackgroundTransparency = 1
+extPage.Visible = false
+
+local extScroll = Instance.new("ScrollingFrame", extPage)
+extScroll.Size = UDim2.new(1,0,1,0)
+extScroll.BackgroundTransparency = 1
+extScroll.BorderSizePixel = 0
+extScroll.ScrollBarThickness = 3
+extScroll.ScrollBarImageColor3 = C.ACCENT
+extScroll.CanvasSize = UDim2.new(0,0,0,1100)
+
+MakeHeader(extScroll, 8, "EXTRAS")
+
+-- ── SPECTATE ──
+MakeHeader(extScroll, 46, "SPECTATE")
+
+local spectateTarget = nil
+local spectateConn   = nil
+
+local function StopSpectate()
+    if spectateConn then spectateConn:Disconnect() spectateConn = nil end
+    spectateTarget = nil
+    workspace.CurrentCamera.CameraType = Enum.CameraType.Custom
+    local char = LocalPlayer.Character
+    workspace.CurrentCamera.CameraSubject = char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function SpectatePlayer(plr)
+    StopSpectate()
+    if not plr or not plr.Character then return end
+    spectateTarget = plr
+    local cam = workspace.CurrentCamera
+    -- Use Custom + CameraSubject so you keep full mouse control
+    cam.CameraType    = Enum.CameraType.Custom
+    cam.CameraSubject = plr.Character:FindFirstChildOfClass("Humanoid")
+        or plr.Character:FindFirstChild("HumanoidRootPart")
+    -- Watch for character respawn and reattach
+    spectateConn = plr.CharacterAdded:Connect(function(char)
+        if spectateTarget ~= plr then return end
+        task.wait(0.1)
+        cam.CameraSubject = char:FindFirstChildOfClass("Humanoid")
+            or char:FindFirstChild("HumanoidRootPart")
+    end)
+end
+
+-- Player list
+local specFrame = Instance.new("Frame", extScroll)
+specFrame.Size = UDim2.new(1,-16,0,150)
+specFrame.Position = UDim2.new(0,8,0,70)
+specFrame.BackgroundColor3 = C.ROW
+specFrame.BorderSizePixel = 0
+Instance.new("UICorner", specFrame).CornerRadius = UDim.new(0,8)
+
+local specScroll = Instance.new("ScrollingFrame", specFrame)
+specScroll.Size = UDim2.new(1,0,1,0)
+specScroll.BackgroundTransparency = 1
+specScroll.BorderSizePixel = 0
+specScroll.ScrollBarThickness = 3
+specScroll.ScrollBarImageColor3 = C.ACCENT
+specScroll.CanvasSize = UDim2.new(0,0,0,0)
+Instance.new("UIListLayout", specScroll).Padding = UDim.new(0,3)
+local sp = Instance.new("UIPadding", specScroll)
+sp.PaddingLeft = UDim.new(0,4) sp.PaddingTop = UDim.new(0,4) sp.PaddingRight = UDim.new(0,4)
+
+local specBtns = {}
+
+local function RefreshSpecList()
+    for _, b in pairs(specBtns) do b:Destroy() end
+    specBtns = {}
+    for _, plr in Players:GetPlayers() do
+        if plr == LocalPlayer then continue end
+        local btn = Instance.new("TextButton", specScroll)
+        btn.Size = UDim2.new(1,-4,0,28)
+        btn.BackgroundColor3 = spectateTarget == plr and C.ACCENT or C.BG
+        btn.BorderSizePixel = 0
+        btn.Text = (plr.DisplayName or plr.Name).." ["..plr.Name.."]"
+        btn.TextColor3 = C.TEXT
+        btn.Font = Enum.Font.GothamSemibold
+        btn.TextSize = 11
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0,6)
+        btn.MouseButton1Click:Connect(function()
+            if spectateTarget == plr then StopSpectate() else SpectatePlayer(plr) end
+            RefreshSpecList()
+        end)
+        table.insert(specBtns, btn)
+    end
+    specScroll.CanvasSize = UDim2.new(0,0,0, #specBtns*31+8)
+end
+
+local stopBtn = Instance.new("TextButton", extScroll)
+stopBtn.Size = UDim2.new(1,-16,0,30)
+stopBtn.Position = UDim2.new(0,8,0,228)
+stopBtn.BackgroundColor3 = Color3.fromRGB(160,40,40)
+stopBtn.BorderSizePixel = 0
+stopBtn.Text = "⛔  Stop Spectating"
+stopBtn.TextColor3 = Color3.new(1,1,1)
+stopBtn.Font = Enum.Font.GothamBold
+stopBtn.TextSize = 12
+Instance.new("UICorner", stopBtn).CornerRadius = UDim.new(0,8)
+stopBtn.MouseButton1Click:Connect(function() StopSpectate() RefreshSpecList() end)
+
+local refBtn = Instance.new("TextButton", extScroll)
+refBtn.Size = UDim2.new(1,-16,0,30)
+refBtn.Position = UDim2.new(0,8,0,264)
+refBtn.BackgroundColor3 = C.ROW
+refBtn.BorderSizePixel = 0
+refBtn.Text = "🔄  Refresh List"
+refBtn.TextColor3 = C.ACCENT
+refBtn.Font = Enum.Font.GothamBold
+refBtn.TextSize = 12
+Instance.new("UICorner", refBtn).CornerRadius = UDim.new(0,8)
+refBtn.MouseButton1Click:Connect(RefreshSpecList)
+
+Players.PlayerAdded:Connect(RefreshSpecList)
+Players.PlayerRemoving:Connect(function(plr)
+    if spectateTarget == plr then StopSpectate() end
+    RefreshSpecList()
+end)
+task.defer(RefreshSpecList)
+
+-- Divider before existing extras
+MakeHeader(extScroll, 308, "FPS BOOST")
+
+-- ── FPS BOOST LOGIC ──
+local fpsBoostActive = false
+local fpsOriginalProps = {}  -- store originals to restore
+
+local FPS_REMOVE_TAGS = {"Leaves", "WindShake", "Snow"}
+local FPS_HIDDEN_PARTS = {}   -- parts we hid
+local FPS_RESTORED = {}
+
+local function ApplyFPSBoost()
+    fpsBoostActive = true
+    FPS_HIDDEN_PARTS = {}
+
+    -- 1. Hide leaves, wind-shake foliage, snow particles (tagged)
+    for _, tag in FPS_REMOVE_TAGS do
+        for _, obj in CollectionService:GetTagged(tag) do
+            if obj:IsA("BasePart") or obj:IsA("MeshPart") or obj:IsA("SpecialMesh") then
+                if obj.Transparency < 1 then
+                    table.insert(FPS_HIDDEN_PARTS, {obj=obj, t=obj.Transparency})
+                    obj.Transparency = 1
+                end
+            elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") then
+                if obj.Enabled then
+                    table.insert(FPS_HIDDEN_PARTS, {obj=obj, enabled=true})
+                    obj.Enabled = false
+                end
+            elseif obj:IsA("Model") then
+                for _, child in obj:GetDescendants() do
+                    if child:IsA("BasePart") and child.Transparency < 1 then
+                        table.insert(FPS_HIDDEN_PARTS, {obj=child, t=child.Transparency})
+                        child.Transparency = 1
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Disable shadows on all parts (huge FPS gain)
+    for _, obj in workspace:GetDescendants() do
+        if obj:IsA("BasePart") and obj.CastShadow then
+            table.insert(FPS_HIDDEN_PARTS, {obj=obj, shadow=true})
+            obj.CastShadow = false
+        end
+    end
+
+    -- 3. Kill all particles/emitters in workspace (grass puffs, smoke etc)
+    for _, obj in workspace:GetDescendants() do
+        if (obj:IsA("ParticleEmitter") or obj:IsA("Smoke") or obj:IsA("Fire") or obj:IsA("Sparkles"))
+            and obj.Enabled then
+            table.insert(FPS_HIDDEN_PARTS, {obj=obj, enabled=true})
+            obj.Enabled = false
+        end
+    end
+
+    -- 4. Lower render quality settings
+    settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+
+    -- 5. Reduce shadow softness (Lighting)
+    local L = game:GetService("Lighting")
+    fpsOriginalProps.ShadowSoftness = L.ShadowSoftness
+    fpsOriginalProps.GlobalShadows  = L.GlobalShadows
+    L.ShadowSoftness = 0
+    L.GlobalShadows  = false
+end
+
+local function RemoveFPSBoost()
+    fpsBoostActive = false
+
+    -- Restore all hidden parts
+    for _, entry in FPS_HIDDEN_PARTS do
+        pcall(function()
+            if entry.shadow ~= nil then
+                entry.obj.CastShadow = true
+            elseif entry.enabled ~= nil then
+                entry.obj.Enabled = true
+            else
+                entry.obj.Transparency = entry.t
+            end
+        end)
+    end
+    FPS_HIDDEN_PARTS = {}
+
+    -- Restore render quality
+    settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
+
+    -- Restore lighting
+    local L = game:GetService("Lighting")
+    if fpsOriginalProps.ShadowSoftness then
+        L.ShadowSoftness = fpsOriginalProps.ShadowSoftness
+    end
+    if fpsOriginalProps.GlobalShadows ~= nil then
+        L.GlobalShadows = fpsOriginalProps.GlobalShadows
+    end
+end
+
+local fpsRow = MakeRow(extScroll, 334, "🚀", "FPS Boost")
+MakePill(fpsRow, -56, 11, false, function(s)
+    if s then ApplyFPSBoost() else RemoveFPSBoost() end
+end)
+
+-- Individual toggles
+local fpsLeafRow = MakeRow(extScroll, 380, "🍂", "Hide Leaves / Foliage")
+MakePill(fpsLeafRow, -56, 11, true, function(s)
+    for _, tag in FPS_REMOVE_TAGS do
+        for _, obj in CollectionService:GetTagged(tag) do
+            for _, child in (obj:IsA("Model") and obj:GetDescendants() or {obj}) do
+                if child:IsA("BasePart") then
+                    child.Transparency = s and 1 or 0
+                end
+            end
+        end
+    end
+end)
+
+local fpsShadowRow = MakeRow(extScroll, 426, "☀", "Disable Shadows")
+MakePill(fpsShadowRow, -56, 11, true, function(s)
+    game:GetService("Lighting").GlobalShadows = not s
+end)
+
+local fpsParticleRow = MakeRow(extScroll, 472, "✨", "Hide Particles / Effects")
+MakePill(fpsParticleRow, -56, 11, true, function(s)
+    for _, obj in workspace:GetDescendants() do
+        if obj:IsA("ParticleEmitter") or obj:IsA("Smoke")
+            or obj:IsA("Fire") or obj:IsA("Sparkles") then
+            obj.Enabled = not s
+        end
+    end
+end)
+
+MakeHeader(extScroll, 518, "MISC")
+
+local r2 = MakeRow(extScroll, 544, "⚡", "Infinite Stamina")
+MakePill(r2,-56,11,false,function(s) SetInfStamina(s) end)
+
+local r3 = MakeRow(extScroll, 590, "🔋", "More Stamina")
+MakePill(r3,-56,11,false,function(s) SetMoreStamina(s) end)
+
+local r5 = MakeRow(extScroll, 636, "🧍", "No Ragdoll")
+MakePill(r5,-56,11,false,function(s) SetNoRagdoll(s) end)
+
+local r5b = MakeRow(extScroll, 682, "🍂", "No Fall Damage")
+MakePill(r5b,-56,11,false,function(s) SetNoFall(s) end)
+
+local r7 = MakeRow(extScroll, 728, "🤝", "Instant Interact")
+MakePill(r7,-56,11,false,function(s) INSTANT_INTERACT=s end)
+
+local r8 = MakeRow(extScroll, 774, "🔓", "Auto Lockpick")
+MakePill(r8,-56,11,false,function(s) SetLockpick(s) end)
+
+pages[6] = extPage
+-- gun mods page registered after extPage
+pages[7] = gunPage
+
+-- ══════════════════════════════════════════════
+--  SIDEBAR NAV
+-- ══════════════════════════════════════════════
+local NAV = {
+    {icon="✈",  label="Fly"},
+    {icon="⚔",  label="Kill Aura"},
+    {icon="🛒", label="Shop"},
+    {icon="👁",  label="ESP"},
+    {icon="⏰", label="Anti-AFK"},
+    {icon="⚙",  label="Extras"},
+    {icon="🔫", label="Guns"},
+}
+local navBtns = {}
+
+local function BuildNav(idx, item, yPos)
+    local btn = Instance.new("TextButton", sidebar)
+    btn.Size = UDim2.new(1,-14,0,36)
+    btn.Position = UDim2.new(0,7,0,yPos)
+    btn.BackgroundColor3 = idx==1 and C.ROW_HOV or C.BG
+    btn.BackgroundTransparency = idx==1 and 0 or 1
+    btn.Text = ""
+    btn.BorderSizePixel = 0
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0,7)
+
+    local accent = Instance.new("Frame", btn)
+    accent.Size = UDim2.new(0,3,0.55,0)
+    accent.Position = UDim2.new(0,0,0.225,0)
+    accent.BackgroundColor3 = C.ACCENT
+    accent.BorderSizePixel = 0
+    accent.Visible = idx==1
+    Instance.new("UICorner", accent).CornerRadius = UDim.new(1,0)
+
+    local ic = Instance.new("TextLabel", btn)
+    ic.Size = UDim2.new(0,22,1,0)
+    ic.Position = UDim2.new(0,10,0,0)
+    ic.BackgroundTransparency = 1
+    ic.Text = item.icon
+    ic.TextColor3 = idx==1 and C.TEXT or C.SUBTEXT
+    ic.Font = Enum.Font.GothamBold
+    ic.TextSize = 15
+
+    local lbl = Instance.new("TextLabel", btn)
+    lbl.Size = UDim2.new(1,-38,1,0)
+    lbl.Position = UDim2.new(0,34,0,0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = item.label
+    lbl.TextColor3 = idx==1 and C.TEXT or C.SUBTEXT
+    lbl.Font = Enum.Font.GothamSemibold
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+    navBtns[idx] = {btn=btn, accent=accent, ic=ic, lbl=lbl}
+
+    local ti = TweenInfo.new(0.14)
+    btn.MouseButton1Click:Connect(function()
+        for i, nb in navBtns do
+            TweenService:Create(nb.btn, ti, {BackgroundTransparency=1}):Play()
+            nb.accent.Visible = false
+            nb.ic.TextColor3 = C.SUBTEXT
+            nb.lbl.TextColor3 = C.SUBTEXT
+            pages[i].Visible = false
+        end
+        TweenService:Create(btn, ti, {BackgroundTransparency=0, BackgroundColor3=C.ROW_HOV}):Play()
+        accent.Visible = true
+        ic.TextColor3 = C.TEXT
+        lbl.TextColor3 = C.TEXT
+        pages[idx].Visible = true
+    end)
+end
+
+for i, item in ipairs(NAV) do
+    BuildNav(i, item, 8 + (i-1)*42)
+end
+
+-- ══════════════════════════════════════════════
+--  INPUT
+-- ══════════════════════════════════════════════
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    local key = input.KeyCode
+
+    if settingBind then
+        FLY_BIND = key
+        bindValLbl.Text = "[ "..key.Name.." ]"
+        bindValLbl.TextColor3 = C.ACCENT
+        settingBind = false
+        return
+    end
+
+    if key == FLY_BIND then
+        local s = not FLY_ENABLED
+        toggleFly(s)
+        if setFlyPillState then setFlyPillState(s) end
+    end
+
+    if key==Enum.KeyCode.W then moveKeys.W=1 end
+    if key==Enum.KeyCode.A then moveKeys.A=1 end
+    if key==Enum.KeyCode.S then moveKeys.S=1 end
+    if key==Enum.KeyCode.D then moveKeys.D=1 end
+    if key==Enum.KeyCode.E then moveKeys.Up=1 end
+    if key==Enum.KeyCode.Q then moveKeys.Down=1 end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    local key = input.KeyCode
+    if key==Enum.KeyCode.W then moveKeys.W=0 end
+    if key==Enum.KeyCode.A then moveKeys.A=0 end
+    if key==Enum.KeyCode.S then moveKeys.S=0 end
+    if key==Enum.KeyCode.D then moveKeys.D=0 end
+    if key==Enum.KeyCode.E then moveKeys.Up=0 end
+    if key==Enum.KeyCode.Q then moveKeys.Down=0 end
+end)
+
+print("✅ Blackout Panel v3.0 loaded | F = Fly | Gun Mods + Full Bright + ESP per-type colors")
